@@ -1,64 +1,73 @@
 # Clive Pi Deployment
 
-This Pi setup uses the split architecture:
+This repo is the complete Pi-side client package for a dedicated Clive device.
 
-- `clive-listener/` owns the microphone, wake word detection, and VAD
-- `pi-client/` serves the touchscreen UI locally
-- Chromium runs the UI in kiosk mode
-- `host-server/` stays on the Mac/host machine
+## Services
 
-## Fresh Pi Install
+- `clive-app.service`: native touchscreen app
+- `clive-listener.service`: wake word, VAD, and mic capture
+- `clive-ui.service`: local browser fallback/debug server
 
-1. Install system packages:
-   `sudo apt update && sudo apt install -y nodejs npm python3-pip python3-venv chromium-browser libportaudio2 portaudio19-dev libatlas-base-dev curl`
-2. Clone the repo to the Pi:
-   `git clone <your-repo-url> /home/pi/open-clive`
-3. Install Node dependencies:
-   `cd /home/pi/open-clive && npm run install:all`
-4. Install listener dependencies:
-   `cd /home/pi/open-clive && python3 -m pip install -r clive-listener/requirements.txt`
-5. Copy the env file:
-   `sudo cp /home/pi/open-clive/pi-client/deploy/clive-pi.env.example /etc/default/clive-pi`
-6. Edit `/etc/default/clive-pi` and set the Mac host IP/hostname.
-7. Place your wake word model or recorded templates in [models](./../clive-listener/models).
+## Fresh Install
 
-## Install Services
+```bash
+git clone <your-repo-url> /home/pi/Open-Clive-Client
+cd /home/pi/Open-Clive-Client
+sudo ./install-pi-client.sh
+sudo nano /etc/default/clive-pi
+sudo systemctl restart clive-ui clive-listener clive-app
+```
 
-1. Copy the service files:
-   `sudo cp /home/pi/open-clive/pi-client/deploy/systemd/clive-*.service /etc/systemd/system/`
-2. Reload systemd:
-   `sudo systemctl daemon-reload`
-3. Enable services:
-   `sudo systemctl enable clive-ui.service clive-listener.service clive-kiosk.service`
-4. Start services:
-   `sudo systemctl start clive-ui.service clive-listener.service clive-kiosk.service`
+## Required Host Config
 
-## Host Changes
+Set these in `/etc/default/clive-pi`:
 
-- The Pi UI reads `CLIVE_HOST_HTTP_URL` and `CLIVE_HOST_WS_URL` from `/etc/default/clive-pi`.
-- The listener reads `CLIVE_LISTENER_HOST` plus wake-word tuning values from the same file.
-- The browser no longer owns the microphone when the listener is connected.
+- `CLIVE_HOSTNAME`
+- `CLIVE_HOST_HTTP_URL`
+- `CLIVE_HOST_WS_URL`
+- `CLIVE_LISTENER_HOST`
+- `HOST_WS_URL`
+
+## Verification
+
+```bash
+systemctl status clive-app clive-listener clive-ui
+journalctl -u clive-app.service -n 50 --no-pager
+journalctl -u clive-listener.service -n 50 --no-pager
+journalctl -u clive-ui.service -n 50 --no-pager
+```
+
+Expected:
+- native app launches on the Pi display
+- listener connects to host websocket
+- native app connects to host websocket
+- wake word works
+- playback works through the configured output sink or Pulse default
 
 ## Useful Commands
 
-- Restart UI: `sudo systemctl restart clive-ui.service`
-- Restart listener: `sudo systemctl restart clive-listener.service`
-- Restart kiosk: `sudo systemctl restart clive-kiosk.service`
-- Tail UI logs: `journalctl -u clive-ui.service -f`
-- Tail listener logs: `journalctl -u clive-listener.service -f`
-- Tail kiosk logs: `journalctl -u clive-kiosk.service -f`
+```bash
+sudo systemctl restart clive-app.service
+sudo systemctl restart clive-listener.service
+sudo systemctl restart clive-ui.service
+sudo systemctl stop clive-app.service
+sudo systemctl stop clive-listener.service
+sudo systemctl stop clive-ui.service
+journalctl -u clive-app.service -f
+journalctl -u clive-listener.service -f
+journalctl -u clive-ui.service -f
+```
 
-## First-Boot Checklist
+## Local Device State
 
-- `clive-ui.service` serves `http://localhost:3000`
-- Chromium opens fullscreen to the local UI
-- `clive-listener.service` connects to the host websocket
-- `/api/status` on the host shows `listenerClients > 0`
-- The UI sidebar reports `Listener online`
+The native app writes per-device settings to:
 
-## If The Screen Loads But Clive Is Disconnected
+- `runtime/client-settings.json`
 
-1. Verify the Mac host is reachable from the Pi.
-2. Re-check `CLIVE_HOST_HTTP_URL`, `CLIVE_HOST_WS_URL`, and `CLIVE_LISTENER_HOST` in `/etc/default/clive-pi`.
-3. Confirm the host server is running on port `3100`.
-4. Inspect listener logs for wake-word model or audio-device errors.
+Do not commit that file.
+
+## Notes For Future Agents
+
+- Prefer the native app over the browser UI when making UX changes.
+- Treat the repo as the deployment source of truth for new Pis.
+- If the wake word works but the native UI feels slow to reflect it, inspect the local listener-status relay used by the native app.

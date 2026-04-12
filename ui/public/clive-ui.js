@@ -61,14 +61,17 @@ const settingAmbientMotion = document.getElementById('setting-ambient-motion');
 const settingCompactMode = document.getElementById('setting-compact-mode');
 const settingShowHistory = document.getElementById('setting-show-history');
 const settingLargeText = document.getElementById('setting-large-text');
-const btnExitKiosk = document.getElementById('btn-exit-kiosk');
+const listenerMonitor = document.getElementById('listener-monitor');
+const listenerCanvas = document.getElementById('listener-canvas');
+const listenerLabel = document.getElementById('listener-label');
 
 // ---- State ----
 
 let ws = null;
 let currentState = 'idle';
 let mediaStream = null;
-let audioContext = null;
+let captureAudioContext = null;
+let playbackAudioContext = null;
 let audioProcessor = null;
 let mediaSource = null;
 let passiveMonitorProcessor = null;
@@ -96,10 +99,15 @@ let deferredState = null;
 let bargeInArmed = false;
 let bargeInFrameCount = 0;
 let lastBargeInAt = 0;
+let playbackStartedAt = 0;
+let bargeInIgnoreUntil = 0;
+let bargeInNoiseFloor = 0.0035;
 
-const BARGE_IN_THRESHOLD = 0.028;
-const BARGE_IN_MIN_FRAMES = 2;
+const BARGE_IN_THRESHOLD = 0.015;
+const BARGE_IN_MIN_FRAMES = 4;
 const BARGE_IN_COOLDOWN_MS = 1800;
+const BARGE_IN_IGNORE_AFTER_PLAYBACK_MS = 900;
+const BARGE_IN_DYNAMIC_MULTIPLIER = 3.2;
 let autoListenNoSpeechTimeout = 5000;
 
 // VAD
@@ -114,6 +122,17 @@ let isAutoListening = false;
 let autoListenStartupTimer = null;
 let lastHostStatus = null;
 let listenerConnected = false;
+
+// Listener status monitor
+let listenerStatusWs = null;
+let listenerRms = 0;
+let listenerWakeFlash = 0;
+const LISTENER_STATE_LABELS = {
+  standby:  'Watching',
+  listening: 'Recording',
+  waiting:  'Processing',
+  speaking: 'Playing back',
+};
 
 // Settings
 const SETTINGS_KEY = 'clive_dashboard_settings_v1';
@@ -139,6 +158,144 @@ const settings = loadSettings();
 
 function saveSettings() {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+// ---- Wake beep ----
+
+function playWakeBeep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    // Two-tone rising chime: 660Hz → 880Hz
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(660, ctx.currentTime);
+    osc.frequency.linearRampToValueAtTime(880, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.25, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.22);
+    osc.onended = () => ctx.close();
+  } catch (e) { /* audio not available */ }
+}
+
+// ---- Listener status monitor ----
+
+function setListenerMonitorState(state) {
+  if (!listenerMonitor) return;
+  listenerMonitor.classList.remove('state-watching', 'state-recording', 'state-processing', 'state-playback', 'state-wake', 'state-offline');
+  const cls = {
+    standby: 'state-watching',
+    listening: 'state-recording',
+    waiting: 'state-processing',
+    speaking: 'state-playback',
+  }[state] || 'state-offline';
+  listenerMonitor.classList.add(cls);
+}
+
+function connectListenerStatus() {
+  const port = (window.CLIVE_CONFIG && window.CLIVE_CONFIG.uiPort) || 3000;
+  const url = `ws://${location.hostname || 'localhost'}:${port}/listener-status`;
+
+  try {
+    listenerStatusWs = new WebSocket(url);
+  } catch (e) {
+    setTimeout(connectListenerStatus, 3000);
+    return;
+  }
+
+  listenerStatusWs.addEventListener('open', () => {
+    if (listenerLabel) listenerLabel.textContent = 'Watching';
+    setListenerMonitorState('standby');
+  });
+
+  listenerStatusWs.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+
+    if (msg.type === 'level') {
+      listenerRms = Math.max(listenerRms, msg.rms || 0);
+      if (listenerWakeFlash <= 0) {
+        if (listenerLabel) listenerLabel.textContent = LISTENER_STATE_LABELS[msg.state] || 'Watching';
+        setListenerMonitorState(msg.state || 'standby');
+      }
+    } else if (msg.type === 'wake_word') {
+      playWakeBeep();
+      listenerWakeFlash = 40;
+      listenerRms = 1.0;
+      if (listenerLabel) listenerLabel.textContent = 'Hey Clive!';
+      if (listenerMonitor) {
+        listenerMonitor.classList.remove('state-watching', 'state-recording', 'state-processing', 'state-playback', 'state-offline');
+        listenerMonitor.classList.add('state-wake');
+      }
+    } else if (msg.type === 'state') {
+      if (listenerWakeFlash <= 0) {
+        if (listenerLabel) listenerLabel.textContent = LISTENER_STATE_LABELS[msg.state] || 'Watching';
+        setListenerMonitorState(msg.state);
+      }
+    } else if (msg.type === 'listener_disconnected') {
+      listenerRms = 0;
+      if (listenerLabel) listenerLabel.textContent = 'Listener offline';
+      setListenerMonitorState('offline');
+    }
+  });
+
+  listenerStatusWs.addEventListener('close', () => {
+    listenerRms = 0;
+    if (listenerLabel) listenerLabel.textContent = 'Listener offline';
+    setListenerMonitorState('offline');
+    setTimeout(connectListenerStatus, 3000);
+  });
+
+  listenerStatusWs.addEventListener('error', () => {
+    listenerStatusWs.close();
+  });
+}
+
+function drawListenerCanvas() {
+  requestAnimationFrame(drawListenerCanvas);
+
+  if (!listenerCanvas) return;
+
+  listenerCanvas.width = listenerCanvas.clientWidth || 280;
+  listenerCanvas.height = listenerCanvas.clientHeight || 36;
+  const ctx = listenerCanvas.getContext('2d');
+  const w = listenerCanvas.width;
+  const h = listenerCanvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const barCount = 28;
+  const barWidth = (w / barCount) * 0.65;
+  const gap = (w / barCount) * 0.35;
+
+  let color;
+  if (listenerWakeFlash > 0) {
+    color = '#c47a3a';
+    listenerWakeFlash--;
+  } else if (listenerRms > 0.008) {
+    color = '#4a9e6a';
+  } else {
+    color = 'rgba(120,100,80,0.3)';
+  }
+
+  ctx.fillStyle = color;
+  const now = Date.now();
+  // Base height: offline=subtle idle, connected=visible idle so user can see it's working
+  const isOffline = listenerMonitor && listenerMonitor.classList.contains('state-offline');
+  const base = isOffline ? 0.08 : 0.22;
+  const scaled = Math.min(0.78, listenerRms * 30);
+  for (let i = 0; i < barCount; i++) {
+    const wave = Math.sin(now / 180 + i * 0.35) * 0.5 + 0.5;
+    const level = Math.min(1, base + scaled * wave);
+    const barH = Math.max(3, level * (h - 4));
+    const x = i * (barWidth + gap);
+    const y = (h - barH) / 2;
+    ctx.fillRect(x, y, barWidth, barH);
+  }
+
+  listenerRms *= 0.88;
 }
 
 // ---- WebSocket ----
@@ -195,6 +352,10 @@ function handleMessage(msg) {
 }
 
 function handleAudioChunk(buffer) {
+  if (!isPlaybackActive()) {
+    playbackStartedAt = Date.now();
+    bargeInIgnoreUntil = playbackStartedAt + BARGE_IN_IGNORE_AFTER_PLAYBACK_MS;
+  }
   serverAudioEnded = false;
   audioQueue.push(buffer);
   if (!isPlaying) playNextChunk();
@@ -480,13 +641,13 @@ async function playNextChunk() {
   const buffer = audioQueue.shift();
 
   try {
-    if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    const audioBuffer = await audioContext.decodeAudioData(buffer.slice(0));
-    const source = audioContext.createBufferSource();
+    unlockAudioContexts();
+    const audioBuffer = await playbackAudioContext.decodeAudioData(buffer.slice(0));
+    const source = playbackAudioContext.createBufferSource();
     currentAudioSource = source;
     source.buffer = audioBuffer;
     source.playbackRate.value = 1.0;
-    source.connect(audioContext.destination);
+    source.connect(playbackAudioContext.destination);
     source.onended = () => {
       if (currentAudioSource === source) currentAudioSource = null;
       playNextChunk();
@@ -525,6 +686,13 @@ function releaseBrowserMic() {
     for (const track of mediaStream.getTracks()) track.stop();
     mediaStream = null;
   }
+  if (captureAudioContext) {
+    captureAudioContext.close().catch(() => {});
+    captureAudioContext = null;
+  }
+  if (playbackAudioContext && playbackAudioContext.state === 'closed') {
+    playbackAudioContext = null;
+  }
   isRecording = false;
   isStartingRecording = false;
   pendingStopAfterStart = false;
@@ -533,24 +701,31 @@ function releaseBrowserMic() {
 async function ensureMicAccess() {
   if (!mediaStream) {
     mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true }
+      audio: {
+        sampleRate: 16000,
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
     });
     micAvailable = true;
     updateDashboard();
   }
-  audioContext = audioContext || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-  if (!mediaSource) mediaSource = audioContext.createMediaStreamSource(mediaStream);
+  captureAudioContext = captureAudioContext || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  playbackAudioContext = playbackAudioContext || new (window.AudioContext || window.webkitAudioContext)();
+  if (!mediaSource) mediaSource = captureAudioContext.createMediaStreamSource(mediaStream);
   if (!passiveMonitorProcessor) initPassiveMonitor();
 }
 
 function initPassiveMonitor() {
-  passiveMonitorProcessor = audioContext.createScriptProcessor(2048, 1, 1);
-  passiveMonitorSink = audioContext.createGain();
+  passiveMonitorProcessor = captureAudioContext.createScriptProcessor(2048, 1, 1);
+  passiveMonitorSink = captureAudioContext.createGain();
   passiveMonitorSink.gain.value = 0;
   passiveMonitorProcessor.onaudioprocess = (e) => processBargeIn(e.inputBuffer.getChannelData(0));
   mediaSource.connect(passiveMonitorProcessor);
   passiveMonitorProcessor.connect(passiveMonitorSink);
-  passiveMonitorSink.connect(audioContext.destination);
+  passiveMonitorSink.connect(captureAudioContext.destination);
 }
 
 async function startRecording(isAuto = false) {
@@ -564,7 +739,7 @@ async function startRecording(isAuto = false) {
   pendingStopAfterStart = false;
   try {
     await ensureMicAccess();
-    audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+    audioProcessor = captureAudioContext.createScriptProcessor(4096, 1, 1);
     audioProcessor.onaudioprocess = (e) => {
       if (!isRecording || !ws || ws.readyState !== WebSocket.OPEN) return;
       const pcm = e.inputBuffer.getChannelData(0);
@@ -574,7 +749,7 @@ async function startRecording(isAuto = false) {
       ws.send(int16.buffer);
     };
     mediaSource.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
+    audioProcessor.connect(passiveMonitorSink);
     isRecording = true;
     send('press_to_talk_start');
     setState('listening');
@@ -594,20 +769,24 @@ async function startRecording(isAuto = false) {
 
 function processBargeIn(pcmData) {
   const now = Date.now();
-  const canBargeIn =
-    canUseBrowserMic() &&
-    settings.bargeIn &&
-    ['speaking', 'thinking', 'working'].includes(currentState) &&
-    !isRecording && !manualPTT &&
-    now - lastBargeInAt > BARGE_IN_COOLDOWN_MS;
-
-  if (!canBargeIn) { bargeInArmed = false; bargeInFrameCount = 0; return; }
-
   let sum = 0;
   for (let i = 0; i < pcmData.length; i++) sum += pcmData[i] * pcmData[i];
   const rms = Math.sqrt(sum / pcmData.length);
 
-  if (rms > BARGE_IN_THRESHOLD) { bargeInFrameCount++; bargeInArmed = true; }
+  bargeInNoiseFloor = (bargeInNoiseFloor * 0.97) + (Math.min(rms, 0.02) * 0.03);
+  const dynamicThreshold = Math.max(BARGE_IN_THRESHOLD, bargeInNoiseFloor * BARGE_IN_DYNAMIC_MULTIPLIER);
+  const canBargeIn =
+    canUseBrowserMic() &&
+    settings.bargeIn &&
+    currentState === 'speaking' &&
+    !isRecording && !manualPTT &&
+    now - lastBargeInAt > BARGE_IN_COOLDOWN_MS &&
+    now > bargeInIgnoreUntil &&
+    now - playbackStartedAt > BARGE_IN_IGNORE_AFTER_PLAYBACK_MS;
+
+  if (!canBargeIn) { bargeInArmed = false; bargeInFrameCount = 0; return; }
+
+  if (rms > dynamicThreshold) { bargeInFrameCount++; bargeInArmed = true; }
   else { bargeInFrameCount = 0; bargeInArmed = false; }
 
   if (bargeInArmed && bargeInFrameCount >= BARGE_IN_MIN_FRAMES) {
@@ -837,11 +1016,24 @@ function toggleSidebar() {
 
 // ---- Events ----
 
+function unlockAudioContexts() {
+  captureAudioContext = captureAudioContext || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  playbackAudioContext = playbackAudioContext || new (window.AudioContext || window.webkitAudioContext)();
+
+  if (captureAudioContext.state === 'suspended') {
+    captureAudioContext.resume().catch(() => {});
+  }
+  if (playbackAudioContext.state === 'suspended') {
+    playbackAudioContext.resume().catch(() => {});
+  }
+}
+
 // PTT — unified pointer events (desktop + mobile)
 btnPTT.addEventListener('contextmenu', (e) => e.preventDefault());
 
 function handlePtrDown(e) {
   e.preventDefault();
+  unlockAudioContexts();
   
   if (activePointerId !== null) return;
   activePointerId = e.pointerId;
@@ -892,14 +1084,8 @@ bindSetting(settingCompactMode, 'compactMode');
 bindSetting(settingShowHistory, 'showHistory');
 bindSetting(settingLargeText, 'largeText');
 
-if (btnExitKiosk) {
-  btnExitKiosk.addEventListener('click', async () => {
-    try { await fetch('/api/exit-kiosk', { method: 'POST' }); }
-    catch (err) { console.warn('Failed to exit kiosk mode:', err); }
-  });
-}
-
 window.addEventListener('resize', updateDashboard);
+window.addEventListener('pointerdown', unlockAudioContexts, { once: true });
 
 // ---- Init ----
 
@@ -911,6 +1097,8 @@ setInterval(updateClock, 30000);
 refreshHostStatus();
 setInterval(refreshHostStatus, 1500);
 connect();
+connectListenerStatus();
+drawListenerCanvas();
 
 // Default sidebar: open on desktop, closed on mobile
 if (window.innerWidth > 960) sidebar.classList.remove('collapsed');

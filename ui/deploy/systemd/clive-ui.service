@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=pi
 EnvironmentFile=-/etc/default/clive-pi
-ExecStart=/bin/bash -lc 'cd "$CLIVE_PROJECT_DIR/pi-client" && npm start'
+ExecStart=/bin/bash -lc 'cd "$CLIVE_PROJECT_DIR/ui" && npm start'
 Restart=always
 RestartSec=3
 

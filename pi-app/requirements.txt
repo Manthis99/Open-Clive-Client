@@ -1,0 +1,4 @@
+av>=12.0,<13
+numpy>=1.24
+sounddevice>=0.4.6
+websockets>=12.0

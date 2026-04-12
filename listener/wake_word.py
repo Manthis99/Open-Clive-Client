@@ -136,7 +136,7 @@ class WakeWordDetector:
         self.sample_rate = 16000
         self.debug = debug
         self.mfcc = MFCCExtractor(sample_rate=self.sample_rate)
-        self.buffer = deque(maxlen=self.sample_rate * 3)
+        self.buffer = deque(maxlen=self.sample_rate * 4)
         self.cooldown = 1.5
         self.last_detection_time = 0
         self.check_interval = 0.1
@@ -307,16 +307,23 @@ class WakeWordDetector:
             return False, 0.0
         self.last_check_time = now
 
-        audio = np.array(list(self.buffer)[-self.sample_rate:], dtype=np.float32)
-        rms = np.sqrt(np.mean(audio[:1024] ** 2))
+        # Look at last 2.5 seconds — the phrase can land anywhere in this window
+        audio = np.array(list(self.buffer)[-(self.sample_rate * 5 // 2):], dtype=np.float32)
+        rms = np.sqrt(np.mean(audio ** 2))
         if rms < self._energy_threshold:
             return False, 0.0
 
-        current_mfcc = self.mfcc.extract(audio)
-        if current_mfcc is None:
-            return False, 0.0
-
-        max_sim = max(self._cosine_sim(current_mfcc, template) for template in self._templates)
+        # Slide a 1-second window every 250ms and take the best similarity
+        window_len = self.sample_rate
+        hop = self.sample_rate // 4
+        max_sim = 0.0
+        for start in range(0, len(audio) - window_len + 1, hop):
+            window_mfcc = self.mfcc.extract(audio[start:start + window_len])
+            if window_mfcc is None:
+                continue
+            sim = max(self._cosine_sim(window_mfcc, t) for t in self._templates)
+            if sim > max_sim:
+                max_sim = sim
         if self.debug and max_sim > 0.1:
             filled = int(max_sim * 30)
             bar = "#" * filled + "." * (30 - filled)
@@ -348,7 +355,8 @@ class WakeWordDetector:
                 time.sleep(1)
             print("   SPEAK NOW!")
 
-            audio = np.concatenate([mic_stream.read(500) for _ in range(32)])
+            # 3-second window — enough for any pace of "hey clive"
+            audio = np.concatenate([mic_stream.read(500) for _ in range(96)])
             audio = self._trim_silence(audio)
             mfcc = self.mfcc.extract(audio)
             if mfcc is not None:

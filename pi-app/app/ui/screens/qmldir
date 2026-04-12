@@ -1,0 +1,4 @@
+module screens
+HomeScreen    1.0 HomeScreen.qml
+HistoryScreen 1.0 HistoryScreen.qml
+SettingsScreen 1.0 SettingsScreen.qml

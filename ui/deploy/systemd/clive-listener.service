@@ -7,7 +7,10 @@ Wants=network-online.target
 Type=simple
 User=pi
 EnvironmentFile=-/etc/default/clive-pi
-ExecStart=/bin/bash -lc 'cd "$CLIVE_PROJECT_DIR/clive-listener" && exec python3 listener.py'
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PULSE_RUNTIME_PATH=/run/user/1000/pulse
+ExecStart=/bin/bash -lc 'exec "$CLIVE_PROJECT_DIR/listener/.venv/bin/python3" "$CLIVE_PROJECT_DIR/listener/listener.py"'
 Restart=always
 RestartSec=3
 

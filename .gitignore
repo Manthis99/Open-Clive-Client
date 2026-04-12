@@ -1,0 +1,9 @@
+ui/node_modules/
+listener/.venv/
+pi-app/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+runtime/*
+!runtime/.gitkeep

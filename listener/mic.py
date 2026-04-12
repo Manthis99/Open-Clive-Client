@@ -6,7 +6,10 @@ Simplified for Clive's single-consumer use case.
 """
 
 import collections
+import json
+import os
 import threading
+from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
@@ -24,7 +27,44 @@ _device_info = None
 _device_lock = threading.Lock()
 
 
+def _project_dir() -> Path:
+    env_dir = os.environ.get("CLIVE_PROJECT_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return Path(__file__).resolve().parents[1]
+
+
+def _load_runtime_mic_override() -> str:
+    try:
+        data = json.loads((_project_dir() / "runtime" / "client-settings.json").read_text())
+        return str(data.get("mic_device", "")).strip()
+    except Exception:
+        return ""
+
+
 def _find_input_device():
+    # Honour runtime override first, then environment (index or name substring)
+    env_dev = _load_runtime_mic_override() or os.environ.get("CLIVE_MIC_DEVICE", "").strip()
+    if env_dev:
+        try:
+            candidate = int(env_dev)
+        except ValueError:
+            candidate = env_dev
+        try:
+            if isinstance(candidate, str):
+                for i, dev in enumerate(sd.query_devices()):
+                    if dev.get("max_input_channels", 0) >= 1 and candidate.lower() in dev["name"].lower():
+                        rate = int(dev.get("default_samplerate", MODEL_RATE))
+                        print(f"[Mic] Using CLIVE_MIC_DEVICE={candidate!r}: {dev['name']} @ {rate}Hz")
+                        return i, rate
+                raise ValueError("no matching device name")
+            info = sd.query_devices(candidate, kind="input")
+            rate = int(info.get("default_samplerate", MODEL_RATE))
+            print(f"[Mic] Using CLIVE_MIC_DEVICE={candidate!r}: {info['name']} @ {rate}Hz")
+            return candidate, rate
+        except Exception as exc:
+            print(f"[Mic] CLIVE_MIC_DEVICE={env_dev!r} not usable ({exc}), falling back")
+
     idx = sd.default.device[0]
     if idx is not None and idx >= 0:
         info = sd.query_devices(idx, kind="input")

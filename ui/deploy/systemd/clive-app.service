@@ -1,0 +1,21 @@
+[Unit]
+Description=Clive Pi Native App
+After=network-online.target display-manager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/pi/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PULSE_RUNTIME_PATH=/run/user/1000/pulse
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+EnvironmentFile=-/etc/default/clive-pi
+WorkingDirectory=%h/Open-Clive-Client/pi-app
+ExecStart=/bin/bash -lc 'exec "$CLIVE_PROJECT_DIR/pi-app/.venv/bin/python3" "$CLIVE_PROJECT_DIR/pi-app/main.py"'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target
